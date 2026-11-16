@@ -23,6 +23,7 @@ description: Run commands on remote telnet, ssh, serial, serial_bridge, prompt/p
 rcmd ls                                            # 先看有哪些设备、是否已连接
 rcmd exec <device> "<cmd>"                         # 主力：跑命令，rcmd 退出码 == 远程退出码
 rcmd exec <device> "<cmd>" -t 60                   # 单命令超时（秒，默认 30，可用 RCMD_TIMEOUT 覆盖）
+rcmd connect <device>                              # 交互式终端（ssh/telnet 自动登录，给人用）
 rcmd push <device> <local> <remote>                # 推文件到设备（ssh→scp / telnet→base64 / adb→adb push）
 rcmd pull <device> <remote> <local>                # 从设备拉文件（同上，按 transport 自动选路）
 rcmd reset <device>                                # 会话乱了/要干净环境时重连
@@ -31,6 +32,8 @@ rcmd logs <device> [n]                             # 调试：看该会话最近
 rcmd stop                                          # 停止 daemon
 rcmd --help                                        # 完整用法
 ```
+
+`rcmd connect <device>` 是**给真人用的**：复用 `devices.yaml` 的地址/凭据直接开交互式终端（ssh/telnet，免输用户名密码），登录后 `vi`/`top`/Ctrl-C 等与本地 ssh 一致，不走 daemon。AI 自身不要用 connect（会占住 TTY 不返回），仍用 `exec`；需要用户手工交互时，把 `rcmd connect <device>` 交给用户在终端里执行。
 
 判断成败就看退出码，和本地命令一样：
 

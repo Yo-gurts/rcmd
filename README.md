@@ -92,6 +92,7 @@ ln -s "$PWD/skills/rcmd" ~/.claude/skills/rcmd   # 或 cp -r
 ```bash
 ./rcmd exec <device> "<command>"   # 执行命令；退出码透传
 ./rcmd exec <device> "<cmd>" -t 60 # 指定单命令超时（秒，默认 30）
+./rcmd connect <device>            # 交互式终端（ssh/telnet 自动登录，免手输用户名/密码）
 ./rcmd push <device> <local> <remote>   # 推文件到设备（ssh→scp / telnet→base64 / adb→adb push）
 ./rcmd pull <device> <remote> <local> # 从设备拉文件（同上）
 ./rcmd ls                          # 列出设备 + 连接状态
@@ -117,6 +118,20 @@ ln -s "$PWD/skills/rcmd" ~/.claude/skills/rcmd   # 或 cp -r
 **断连自愈**：ssh 会话带 `ServerAliveInterval=15` keepalive；exec 遇到
 连接被断（闲置断开、隧道抖动、设备重启）会自动重连并**重试当前命令**，
 调用方一般无需手动 `reset`。
+
+**交互式直连 `rcmd connect <device>`**（仅 ssh/telnet）：用 `devices.yaml`
+里的地址和凭据前台上机，不用再手输用户名/IP/密码，也不用 sshpass/telnet
+命令。登录后接管当前终端（raw 模式双向转发），`vi`/`top`/Ctrl-C/窗口缩放
+等行为与直接 `ssh`/`telnet` 一致；`exit` 或连接断开即返回，**不经过
+daemon**（因此不影响 `exec` 的常驻会话）。
+
+- **ssh**：无密码 → 原生 `ssh`（key/agent，必要时自行提示输密码）；
+  有密码且装了 `sshpass` → `sshpass -e ssh ...`（密码走 `SSHPASS` 环境变量，
+  不会出现在 `ps` 里）；有密码但无 `sshpass` → pexpect 代填密码后接管。
+- **telnet**：pexpect 驱动系统 `telnet`，按 `login_prompt`/`password_prompt`
+  自动登录（没有 `telnet` 时回退 `busybox telnet`）；`shell_prompt` 用于
+  识别登录完成。
+- 其它 transport（serial/adb/…）请继续用 `exec`。
 
 **文件传输按传输方式自动选路**（`push`/`pull` 接口统一）：
 

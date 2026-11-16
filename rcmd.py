@@ -22,6 +22,7 @@ Transports:
 
 Usage:
     rcmd exec <device> "<command>"   run a command in the device's shell
+    rcmd connect <device>            open an interactive terminal (ssh/telnet)
     rcmd push <device> <local> <remote>   copy a local file to the device
     rcmd pull <device> <remote> <local>   copy a file from the device
     rcmd ls                          list devices and session state
@@ -1344,6 +1345,194 @@ def request(req, retries=1):
         sock.close()
 
 
+# ==========================================================================
+# INTERACTIVE CONNECT (foreground terminal, ssh/telnet only)
+#
+# Unlike `exec`, an interactive session can't share the daemon's sentinel-based
+# pipe: the user needs a real TTY (echo, Ctrl-C, full-screen programs). So this
+# runs entirely in the client process and terminates when either side closes.
+# ==========================================================================
+def _ssh_argv(cfg):
+    argv = [
+        "ssh",
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "LogLevel=ERROR",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=4",
+    ]
+    if cfg.get("port"):
+        argv += ["-p", str(cfg["port"])]
+    target = cfg["host"]
+    if cfg.get("username"):
+        target = "%s@%s" % (cfg["username"], target)
+    return argv + [target]
+
+
+def _telnet_argv(cfg):
+    from shutil import which
+
+    binary = which("telnet")
+    if binary:
+        argv = [binary]
+    elif which("busybox"):
+        argv = [which("busybox"), "telnet"]
+    else:
+        return None
+    return argv + [str(cfg["host"]), str(cfg.get("port", "23"))]
+
+
+def _relay_until_done(child):
+    """Attach the user's terminal to `child`'s pty until either side closes."""
+    import fcntl
+    import select
+    import signal
+    import termios
+    import tty
+
+    fd_in = sys.stdin.fileno()
+    fd_out = sys.stdout.fileno()
+    child_fd = child.child_fd
+
+    old_tty = None
+    if os.isatty(fd_in):
+        old_tty = termios.tcgetattr(fd_in)
+        # TCSADRAIN (not the default TCSAFLUSH): keep anything the user typed
+        # before the login handshake finished.
+        tty.setraw(fd_in, termios.TCSADRAIN)  # no local echo/line buffering
+
+    def _sync_window(signum, frame):
+        try:
+            size = fcntl.ioctl(fd_in, termios.TIOCGWINSZ, b"\0" * 8)
+            fcntl.ioctl(child_fd, termios.TIOCSWINSZ, size)
+        except OSError:
+            pass
+
+    prev_winch = signal.signal(signal.SIGWINCH, _sync_window)
+    _sync_window(None, None)
+    stdin_open = True
+    try:
+        while True:
+            watch = [child_fd] + ([fd_in] if stdin_open else [])
+            try:
+                readable, _, _ = select.select(watch, [], [], 1.0)
+            except (InterruptedError, OSError):
+                continue
+            if stdin_open and fd_in in readable:
+                data = os.read(fd_in, 4096)
+                if data:
+                    os.write(child_fd, data)
+                else:
+                    # stdin is a pipe/file that hit EOF: emulate Ctrl-D so the
+                    # remote shell exits instead of leaving us hanging.
+                    os.write(child_fd, b"\x04")
+                    stdin_open = False
+            if child_fd in readable:
+                try:
+                    data = os.read(child_fd, 65536)
+                except OSError:  # EIO once the pty's peer is gone
+                    data = b""
+                if not data:  # remote shell exited
+                    break
+                os.write(fd_out, data)
+    finally:
+        if old_tty is not None:
+            termios.tcsetattr(fd_in, termios.TCSADRAIN, old_tty)
+        signal.signal(signal.SIGWINCH, prev_winch)
+        try:
+            child.close(force=True)
+        except Exception:
+            pass
+    return 0
+
+
+def _spawn_and_relay(name, argv, cfg):
+    """Spawn argv under a pty, optionally answer login/password, then relay."""
+    import pexpect
+
+    password = cfg.get("password")
+    password_prompt = cfg.get("password_prompt", "[Pp]assword:").encode()
+    shell_prompt = cfg.get("shell_prompt", "[#$] ").encode()
+
+    try:
+        # echo=False: the remote pty echoes; the local pty must not (double echo)
+        child = pexpect.spawn(argv[0], argv[1:], encoding=None, timeout=20, echo=False)
+    except Exception as e:
+        sys.stderr.write("rcmd: cannot start %s: %s\n" % (argv[0], e))
+        return 3
+
+    try:
+        if cfg.get("login_prompt"):
+            child.expect(cfg["login_prompt"].encode(), timeout=20)
+            child.sendline(cfg.get("username", "").encode())
+        if password:
+            # A key-authenticated ssh (or autologin telnet) lands on the shell
+            # directly, so accept either prompt.
+            idx = child.expect([password_prompt, shell_prompt], timeout=20)
+            if idx == 0:
+                child.sendline(password.encode())
+        # Show whatever the login produced (banner + prompt); relay takes over.
+        seen = (child.before or b"") + (child.after or b"")
+        if seen:
+            os.write(sys.stdout.fileno(), seen)
+    except pexpect.TIMEOUT:
+        sys.stderr.write("rcmd: %s: login prompt not seen, handing over anyway\n" % name)
+        if child.before:
+            os.write(sys.stdout.fileno(), child.before)
+    except pexpect.EOF:
+        child.close(force=True)
+        sys.stderr.write("rcmd: %s: connection closed during login\n" % name)
+        return 3
+    return _relay_until_done(child)
+
+
+def cmd_connect(name):
+    try:
+        devices = load_config(CONFIG_PATH)
+    except OSError as e:
+        sys.stderr.write("rcmd: cannot read config %s: %s\n" % (CONFIG_PATH, e))
+        return 2
+    if name not in devices:
+        sys.stderr.write("rcmd: unknown device %r (try `rcmd ls`)\n" % name)
+        return 2
+    cfg = devices[name]
+    transport = cfg.get("transport", "ssh")
+    password = cfg.get("password")
+
+    if transport == "ssh":
+        argv = _ssh_argv(cfg)
+        if password:
+            from shutil import which
+
+            if which("sshpass"):
+                # `-e` keeps the password off the command line (no `ps` leak).
+                os.environ["SSHPASS"] = password
+                try:
+                    os.execvp("sshpass", ["sshpass", "-e"] + argv)
+                except OSError:
+                    pass  # fall back to the pexpect path below
+            return _spawn_and_relay(name, argv, cfg)
+        # Key/agent auth: run ssh natively; it prompts on the TTY if needed.
+        try:
+            os.execvp(argv[0], argv)
+        except OSError as e:
+            sys.stderr.write("rcmd: cannot exec %s: %s\n" % (argv[0], e))
+            return 3
+
+    if transport == "telnet":
+        argv = _telnet_argv(cfg)
+        if not argv:
+            sys.stderr.write("rcmd: telnet not found (install telnet or busybox)\n")
+            return 3
+        return _spawn_and_relay(name, argv, cfg)
+
+    sys.stderr.write(
+        "rcmd: `connect` supports ssh/telnet only (device %s uses %s)\n"
+        % (name, transport)
+    )
+    return 2
+
+
 def main(argv):
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(__doc__)
@@ -1360,6 +1549,13 @@ def main(argv):
         except Exception:
             print("daemon not running")
         return 0
+
+    # Interactive connect owns the terminal — no daemon involved.
+    if cmd == "connect":
+        if len(argv) < 2:
+            sys.stderr.write("usage: rcmd connect <device>\n")
+            return 2
+        return cmd_connect(argv[1])
 
     ensure_daemon()
 
