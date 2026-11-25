@@ -1,0 +1,13 @@
+#!/bin/bash
+# rustc 自定义 linker 包装：让 rust-lld 能找到 riscv64 musl 的静态库。
+#   SELF  — rust 自带 self-contained（libc.a / libunwind.a / crt*.o）
+#   EXTRA — 工具链的 libgcc_s.a（rustc 会传 -lgcc_s）、libunwind.a 备份
+# 用法见同目录 README「交叉编译 rathole」。
+SELF="$HOME/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/riscv64gc-unknown-linux-musl/lib/self-contained"
+EXTRA="${RATHOLE_EXTRA_LIBS:-/tmp/riscv_static_libs}"   # 放 libgcc_s.a / libunwind.a
+LLD="$HOME/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
+
+if [ "$1" = "-flavor" ]; then
+  exec "$LLD" "$1" "$2" -L"$SELF" -L"$EXTRA" "${@:3}"
+fi
+exec "$LLD" -flavor gnu -L"$SELF" -L"$EXTRA" "$@"
