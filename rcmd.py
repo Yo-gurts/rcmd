@@ -1215,11 +1215,14 @@ class Daemon:
                 items = []
                 for n, c in self.devices.items():
                     s = self.sessions.get(n)
+                    port = c.get("port")
+                    host = c.get("host")
                     items.append(
                         {
                             "device": n,
                             "transport": c.get("transport"),
-                            "host": c.get("host") or c.get("port"),
+                            "host": host or port,
+                            "port": port if host else None,
                             "connected": bool(s and s.connected),
                         }
                     )
@@ -1622,7 +1625,10 @@ def main(argv):
             print("config: %s" % cfg)
         for d in resp.get("devices", []):
             state = "connected" if d["connected"] else "idle"
-            print("%-10s %-7s %-16s %s" % (d["device"], d["transport"], d["host"], state))
+            target = d["host"]
+            if d.get("port"):
+                target = "%s:%s" % (target, d["port"])
+            print("%-10s %-7s %-21s %s" % (d["device"], d["transport"], target, state))
         return 0
 
     if cmd == "reset":
