@@ -77,16 +77,34 @@ os.makedirs(RUN_DIR, exist_ok=True)
 def load_config(path):
     devices = {}
     cur = None
+    cur_name = None
+    name_lines = {}
     with open(path) as f:
-        for raw in f:
-            line = raw.rstrip("\n")
+        for lineno, raw in enumerate(f, 1):
+            line = raw.rstrip("\r\n")
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
             if not line.startswith(" "):  # top-level device name
-                name = line.split(":", 1)[0].strip()
+                m = re.match(r"^([^\s:#][^:]*):\s*(?:#.*)?$", line)
+                if not m:
+                    raise ValueError(
+                        "%s:%d: malformed device header %r (a device must be a "
+                        "column-0 line like 'name:')" % (path, lineno, line))
+                name = m.group(1).strip()
+                if name in name_lines:
+                    raise ValueError(
+                        "%s:%d: device %r defined again (first at line %d); "
+                        "the later block silently overrides the earlier one"
+                        % (path, lineno, name, name_lines[name]))
+                name_lines[name] = lineno
                 cur = {}
+                cur_name = name
                 devices[name] = cur
             else:
+                if cur is None:
+                    raise ValueError(
+                        "%s:%d: indented key outside a device block"
+                        % (path, lineno))
                 key, _, val = line.strip().partition(":")
                 val = val.strip()
                 if val and val[0] in "\"'":
@@ -95,7 +113,18 @@ def load_config(path):
                     val = val[1:end] if end != -1 else val[1:]
                 else:
                     val = val.split("#", 1)[0].strip()
-                cur[key.strip()] = val
+                key = key.strip()
+                if key in cur:
+                    raise ValueError(
+                        "%s:%d: duplicate key %r in device %r (first value on "
+                        "an earlier line); usually a missing newline before an "
+                        "appended block glue this line onto the previous one"
+                        % (path, lineno, key, cur_name))
+                cur[key] = val
+    for name, cfg in devices.items():
+        if not cfg.get("transport"):
+            raise ValueError("%s:%d: device %r has no transport"
+                             % (path, name_lines[name], name))
     return devices
 
 
@@ -1186,11 +1215,30 @@ class Daemon:
     def __init__(self):
         self.config_path = CONFIG_PATH
         self.devices = load_config(CONFIG_PATH)
+        self.config_error = None
         self.sessions = {}
+
+    def _reload_config(self):
+        """Re-read devices.yaml so edits need no daemon restart (config is tiny).
+
+        A broken edit keeps the last good config; the error is reported by `ls`
+        and by unknown-device lookups instead of breaking stop/reset/ping."""
+        try:
+            self.devices = load_config(self.config_path)
+            self.config_error = None
+        except Exception as e:
+            self.config_error = "%s: %s" % (type(e).__name__, e)
 
     def get_session(self, name):
         if name not in self.devices:
-            raise KeyError("unknown device: %s" % name)
+            self._reload_config()
+            if name in self.devices:
+                pass
+            elif self.config_error:
+                raise KeyError("unknown device: %s (devices.yaml error: %s)"
+                               % (name, self.config_error))
+            else:
+                raise KeyError("unknown device: %s" % name)
         if name not in self.sessions:
             self.sessions[name] = create_session(name, self.devices[name])
         return self.sessions[name]
@@ -1212,6 +1260,9 @@ class Daemon:
                 sess = self.get_session(req["device"])
                 return {"ok": True, "output": sess.pull(req["remote"], req["local"])}
             if action == "ls":
+                self._reload_config()
+                if self.config_error:
+                    return {"ok": False, "error": self.config_error}
                 items = []
                 for n, c in self.devices.items():
                     s = self.sessions.get(n)
@@ -1228,6 +1279,7 @@ class Daemon:
                     )
                 return {"ok": True, "devices": items, "config": self.config_path}
             if action == "reset":
+                self._reload_config()
                 if req["device"] in self.sessions:
                     self.sessions[req["device"]].close()
                     del self.sessions[req["device"]]
